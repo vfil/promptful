@@ -4,7 +4,6 @@ from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
@@ -31,7 +30,9 @@ app.include_router(prompts_router)
 async def health(db: AsyncSession = Depends(get_db)) -> JSONResponse:
     try:
         await db.execute(text("SELECT 1"))
-    except SQLAlchemyError:
+    except Exception:
+        # Broad on purpose: connect failures arrive unwrapped (OSError, asyncpg
+        # errors), not as SQLAlchemyError.
         # Full traceback on purpose: the response body stays generic (this
         # endpoint is unauthenticated), so the log is the only place to debug.
         logger.exception("health check failed")
