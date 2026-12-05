@@ -1,0 +1,72 @@
+name: api-node
+
+# The Node implementation of the API (api-node/SPEC.md §7). Runs only when api-node or this
+# workflow changes; the parity job (M2) will also watch api/.
+on:
+  push:
+    branches: [main]
+    paths: ["api-node/**", ".github/workflows/api-node.yml"]
+  pull_request:
+    paths: ["api-node/**", ".github/workflows/api-node.yml"]
+
+concurrency:
+  group: api-node-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: typecheck, lint, test, build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: api-node
+    steps:
+      - uses: actions/checkout@v7
+
+      # Installs the pnpm version pinned in api-node/package.json "packageManager".
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: api-node/package.json
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: api-node/.nvmrc
+          cache: pnpm
+          cache-dependency-path: api-node/pnpm-lock.yaml
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm lint
+      - run: pnpm format:check
+      - run: pnpm test
+      - run: pnpm build
+
+  docker:
+    name: docker image smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: api-node
+          load: true
+          tags: api-node:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Container serves /healthz and exits 0 on docker stop
+        run: |
+          docker run -d --name api-node -p 8000:8000 api-node:ci
+          for i in $(seq 1 20); do
+            curl -fsS localhost:8000/healthz && break
+            sleep 0.5
+          done
+          curl -fsS localhost:8000/healthz
+          docker stop api-node
+          code=$(docker inspect -f '{{.State.ExitCode}}' api-node)
+          docker logs api-node
+          test "$code" = "0"

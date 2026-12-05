@@ -1,0 +1,36 @@
+{
+  "name": "promptful-api-node",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Node.js/TypeScript implementation of the Promptful API (REST parity + GraphQL)",
+  "type": "module",
+  "engines": {
+    "node": ">=26"
+  },
+  "packageManager": "pnpm@11.21.0",
+  "scripts": {
+    "dev": "node --watch --env-file-if-exists=.env src/main.ts | pino-pretty",
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node --enable-source-maps dist/main.js",
+    "typecheck": "tsc --noEmit",
+    "lint": "oxlint --type-aware",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@fastify/type-provider-typebox": "^6.3.0",
+    "fastify": "^5.12.8",
+    "typebox": "^1.4.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "oxlint": "^1.96.0",
+    "oxlint-tsgolint": "^7.0.2009",
+    "pino-pretty": "^13.2.0",
+    "prettier": "^3.10.2",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

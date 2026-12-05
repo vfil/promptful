@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reference · TypeScript toolchain</title>
+<link rel="stylesheet" href="../assets/course.css">
+</head>
+<body class="reference">
+
+<p class="kicker">Reference · api-node · from <a href="../lessons/0002-from-typescript-to-running-javascript.html">Lesson 2</a></p>
+<h1>TypeScript toolchain cheat sheet</h1>
+
+<div class="cols">
+<div>
+<h2>Commands</h2>
+<table>
+  <tr><td><code>pnpm dev</code></td><td>run <code>src/main.ts</code> directly (type stripping), restart on change</td></tr>
+  <tr><td><code>pnpm typecheck</code></td><td><code>tsc --noEmit</code>: check types in src + test, write nothing</td></tr>
+  <tr><td><code>pnpm lint</code></td><td>Oxlint, type-aware: un-awaited promises, unsafe <code>any</code>, …</td></tr>
+  <tr><td><code>pnpm format</code></td><td>Prettier</td></tr>
+  <tr><td><code>pnpm test</code></td><td>Vitest, once (<code>pnpm test:watch</code> to keep watching)</td></tr>
+  <tr><td><code>pnpm build</code></td><td><code>tsc -p tsconfig.build.json</code>: <code>src/</code> → <code>dist/</code> + source maps</td></tr>
+  <tr><td><code>pnpm start</code></td><td><code>node --enable-source-maps dist/main.js</code>, as in production</td></tr>
+</table>
+
+<h2>tsconfig settings that shape the code</h2>
+<table>
+  <tr><th>Setting</th><th>Effect</th></tr>
+  <tr><td><code>module: nodenext</code></td><td>check imports with Node's real ESM/CJS rules</td></tr>
+  <tr><td><code>verbatimModuleSyntax</code></td><td><code>import type</code> deleted on emit; everything else kept verbatim</td></tr>
+  <tr><td><code>rewriteRelativeImportExtensions</code></td><td><code>./x.ts</code> → <code>./x.js</code> in <code>dist/</code></td></tr>
+  <tr><td><code>erasableSyntaxOnly</code></td><td>no <code>enum</code>, parameter properties, runtime <code>namespace</code></td></tr>
+  <tr><td><code>strict</code></td><td>null checks, no implicit <code>any</code>, …</td></tr>
+  <tr><td><code>noUncheckedIndexedAccess</code></td><td><code>arr[i]</code> is <code>T | undefined</code></td></tr>
+</table>
+</div>
+
+<div>
+<h2>Import rules</h2>
+<ul>
+  <li>Relative imports name the file: <code>"./config.ts"</code>, never <code>"./config"</code>.</li>
+  <li>Types-only imports say so: <code>import type { Config }</code> or <code>{ x, type Y }</code>.</li>
+  <li><code>"type": "module"</code> in <code>package.json</code> → <code>.js</code> files are ES modules.</li>
+</ul>
+
+<h2>Instead of …</h2>
+<table>
+  <tr><th>Not allowed</th><th>Use</th></tr>
+  <tr><td><code>enum Level { Info }</code></td><td><code>type Level = "info" | "debug"</code></td></tr>
+  <tr><td><code>constructor(private x: X)</code></td><td>declare the field, assign in the body</td></tr>
+  <tr><td><code>namespace Utils { … }</code></td><td>a module: <code>export function …</code></td></tr>
+  <tr><td>decorators <code>@Field()</code></td><td>plain functions and objects</td></tr>
+</table>
+
+<h2>Promises and the linter</h2>
+<ul>
+  <li>Every promise is awaited, returned, or explicitly discarded with <code>void</code>
+  (only when errors are handled inside).</li>
+  <li><code>no-misused-promises</code>: don't pass an <code>async</code> function where a callback's return is ignored.</li>
+</ul>
+
+<h2>Dependencies</h2>
+<ul>
+  <li><code>pnpm-lock.yaml</code> is committed; CI and Docker use <code>--frozen-lockfile</code>.</li>
+  <li>pnpm 11 may skip very fresh releases (<code>minimumReleaseAge</code>): expect "latest minus one" sometimes.</li>
+</ul>
+</div>
+</div>
+
+</body>
+</html>

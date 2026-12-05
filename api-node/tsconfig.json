@@ -1,0 +1,28 @@
+{
+  // Type-checks everything (src + test). Never emits: see tsconfig.build.json for that.
+  "compilerOptions": {
+    // Node 26 understands all modern syntax, so emit it as-is.
+    "target": "esnext",
+    // Node's own ESM/CommonJS rules, decided per file by package.json "type".
+    "module": "nodenext",
+    "types": ["node"],
+
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+
+    // Only syntax Node can run by stripping types (ADR-0003 / SPEC §2):
+    // no enum, no decorators, no parameter properties, no runtime namespace.
+    "erasableSyntaxOnly": true,
+    // `import type` must be explicit, so stripping a type import can't change runtime behaviour.
+    "verbatimModuleSyntax": true,
+    // We write `./app.ts` in imports (so Node runs src/ directly in dev);
+    // tsc rewrites them to `./app.js` when emitting dist/.
+    "rewriteRelativeImportExtensions": true,
+
+    "skipLibCheck": true,
+    "noEmit": true
+  },
+  "include": ["src", "test", "vitest.config.ts"]
+}

@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reference · Process lifecycle</title>
+<link rel="stylesheet" href="../assets/course.css">
+</head>
+<body class="reference">
+
+<p class="kicker">Reference · api-node · from <a href="../lessons/0001-how-the-service-starts-and-stops.html">Lesson 1</a></p>
+<h1>Process lifecycle cheat sheet</h1>
+
+<div class="cols">
+<div>
+<h2>Life of the process</h2>
+<ol class="timeline">
+  <li><b>Validate config</b>: bad value → stderr message, exit 1</li>
+  <li><b>Build app</b>: <code>buildApp(config)</code>, no port yet (tests stop here)</li>
+  <li><b>Listen</b>: <code>/healthz</code> 200, <code>/readyz</code> 200</li>
+  <li class="signal"><b>SIGTERM / SIGINT</b> → readiness 503</li>
+  <li><b>Drain</b>: <code>app.close()</code>; responses get <code>Connection: close</code></li>
+  <li><b>Exit 0</b>: event loop empty. Safety timer → exit 1 after <code>SHUTDOWN_TIMEOUT_MS</code></li>
+</ol>
+
+<h2>Signals</h2>
+<table>
+  <tr><th>Signal</th><th>Sent by</th><th>Catchable</th><th>Node default</th></tr>
+  <tr><td>SIGTERM (15)</td><td><code>docker stop</code>, <code>kill</code></td><td>yes</td><td>exit 143</td></tr>
+  <tr><td>SIGINT (2)</td><td>Ctrl-C</td><td>yes</td><td>exit 130</td></tr>
+  <tr><td>SIGKILL (9)</td><td><code>docker stop</code> after 10 s</td><td><b>no</b></td><td>dies instantly</td></tr>
+</table>
+<p>Installing a listener replaces Node's default exit
+(<a href="https://nodejs.org/api/process.html#signal-events">docs</a>).</p>
+</div>
+
+<div>
+<h2>Probes</h2>
+<table>
+  <tr><th></th><th>/healthz</th><th>/readyz</th></tr>
+  <tr><td>Asks</td><td>alive?</td><td>send traffic?</td></tr>
+  <tr><td>Fail means</td><td>restart</td><td>route elsewhere</td></tr>
+  <tr><td>Checks DB</td><td>never</td><td>yes (M1+)</td></tr>
+  <tr><td>Shutting down</td><td>200</td><td>503</td></tr>
+</table>
+
+<h2>Exit codes</h2>
+<table>
+  <tr><td><code>0</code></td><td>clean shutdown</td></tr>
+  <tr><td><code>1</code></td><td>bad config · failed to listen · uncaught error · shutdown timed out · second signal</td></tr>
+  <tr><td><code>128+n</code></td><td>killed by signal <i>n</i> with no handler (143 = SIGTERM)</td></tr>
+</table>
+
+<h2>Rules of thumb</h2>
+<ul>
+  <li>Uncaught exception or unhandled rejection → log <code>fatal</code>, exit 1, let the orchestrator restart.</li>
+  <li>Safety timers: <code>.unref()</code> so they never keep the process alive.</li>
+  <li>Shutdown timeout &lt; orchestrator kill timeout (we use 8 s &lt; Docker's 10 s).</li>
+  <li>Dockerfile: exec-form <code>CMD ["node", …]</code> so Node is PID 1 and gets signals.</li>
+  <li>Hooks that must apply to every route go on the <b>root</b> Fastify instance.</li>
+</ul>
+</div>
+</div>
+
+</body>
+</html>

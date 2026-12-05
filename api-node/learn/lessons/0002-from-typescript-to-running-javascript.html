@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lesson 2 · From TypeScript to running JavaScript</title>
+<link rel="stylesheet" href="../assets/course.css">
+</head>
+<body>
+
+<p class="kicker">Lesson 2 · Milestone M0 · about 15 minutes</p>
+<h1>From TypeScript to running JavaScript</h1>
+<p class="subtitle">The same code runs two ways. Four settings make that possible.</p>
+
+<div class="goal">
+  <p><strong>The win</strong></p>
+  <p>You can follow one <code>import</code> line from <code>src/app.ts</code> to
+  <code>dist/app.js</code>, and name the setting responsible for each change along the way. You'll
+  also trigger two errors on purpose, one from the type checker and one from the linter, and read them.</p>
+</div>
+
+<h2>Two ways to run the same code</h2>
+
+<table>
+  <tr><th></th><th>Development</th><th>Production</th></tr>
+  <tr><td>Command</td><td><code>node --watch src/main.ts</code></td><td><code>node dist/main.js</code></td></tr>
+  <tr><td>Who removes the types</td><td>Node itself, at load time</td><td><code>tsc</code>, at build time</td></tr>
+  <tr><td>Type checking</td><td>None: run <code>pnpm typecheck</code></td><td>Same, in CI</td></tr>
+</table>
+
+<p>Node 26 runs <code>.ts</code> files by <em>type stripping</em>: it deletes the type
+annotations and runs what's left
+(<a href="https://nodejs.org/api/typescript.html">Node docs: TypeScript</a>). It never
+<em>checks</em> types. Production runs JavaScript compiled by <code>tsc</code> instead
+(<a href="../../docs/adr/0003-compile-typescript-to-dist.md">ADR-0003</a>). For both to work on the
+same source, the source has to follow a few rules.</p>
+
+<p class="note">Compared with Python: type hints in Python are ignored at runtime too, and
+<code>mypy</code> is the separate checker. <code>tsc --noEmit</code> plays mypy's role here.
+The difference is that TypeScript also has a few features that <em>generate code</em>, and those are
+the ones we forbid.</p>
+
+<h2>Follow one import</h2>
+
+<figure class="code">
+<figcaption>src/app.ts (imports, trimmed)</figcaption>
+<pre><code>import Fastify from "fastify";
+import type { TypeBoxTypeProvider } from "@fastify/type-provider-typebox";
+import type { Config } from "./config.ts";
+import { createLifecycle, type Lifecycle } from "./lifecycle.ts";</code></pre>
+</figure>
+
+<figure class="code">
+<figcaption>dist/app.js after pnpm build (same lines)</figcaption>
+<pre><code>import Fastify from "fastify";
+<span class="dim">                                    ← type-only import: gone</span>
+<span class="dim">                                    ← type-only import: gone</span>
+import { createLifecycle } from "./lifecycle<span class="hl">.js</span>";</code></pre>
+</figure>
+
+<p>Three things happened, each caused by one setting in <code>tsconfig.json</code>:</p>
+
+<table>
+  <tr><th>Setting</th><th>What it does here</th></tr>
+  <tr><td><code>verbatimModuleSyntax</code></td>
+      <td>Imports marked <code>type</code> are deleted, and everything else is kept exactly as written.
+      This forces us to <em>say</em> which imports are types-only, so removing them can never
+      change runtime behaviour. Node's type stripping needs the same marking.</td></tr>
+  <tr><td><code>rewriteRelativeImportExtensions</code></td>
+      <td><code>./lifecycle.ts</code> becomes <code>./lifecycle.js</code> in the output.
+      We write <code>.ts</code> so Node can run <code>src/</code> directly; <code>tsc</code> fixes the
+      paths for <code>dist/</code> (<a href="https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-7.html">TS 5.7 release notes</a>).</td></tr>
+  <tr><td><code>module: "nodenext"</code></td>
+      <td>Type-check imports using Node's real module rules, so a path that would fail at runtime
+      fails in <code>tsc</code> first (<a href="https://www.typescriptlang.org/docs/handbook/modules/reference.html">TS modules reference</a>).</td></tr>
+</table>
+
+<p>Why must the extension be there at all? Because <code>package.json</code> says
+<code>"type": "module"</code>, Node treats our <code>.js</code> files as ES modules
+(<a href="https://nodejs.org/api/packages.html#type">Node docs: "type"</a>), and ES module
+imports must name the file exactly: there's no guessing <code>.js</code> or
+<code>/index.js</code> the way CommonJS <code>require</code> did
+(<a href="https://nodejs.org/api/esm.html#mandatory-file-extensions">Node docs: mandatory file extensions</a>).</p>
+
+<details class="recall">
+  <summary>Before reading on: what would break if <code>"type": "module"</code> were missing from
+  <code>package.json</code>?</summary>
+  <p>Node would treat <code>dist/*.js</code> as CommonJS, and the first <code>import</code> statement
+  would be a syntax error. That's why the Dockerfile copies <code>package.json</code> into the
+  runtime image even though it doesn't install anything from it.</p>
+</details>
+
+<h2>The fourth setting: no code-generating syntax</h2>
+
+<p><code>erasableSyntaxOnly</code> makes <code>tsc</code> reject TypeScript features that
+can't simply be deleted, because they turn into JavaScript code: <code>enum</code>, parameter
+properties, and namespaces with runtime code
+(<a href="https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-8.html">TS 5.8 release notes</a>).
+We compile for production anyway, but keeping this setting means dev can run <code>src/</code>
+directly. The modern alternatives are plain JavaScript:</p>
+
+<figure class="code">
+<figcaption>instead of an enum</figcaption>
+<pre><code><span class="dim">// enum LogLevel { Info, Debug }         ← not allowed</span>
+type LogLevel = "info" | "debug";        <span class="dim">// a union of string literals</span></code></pre>
+</figure>
+
+<p class="note">This is also why <code>config.ts</code> builds the log level with
+<code>Type.Union([Type.Literal("info"), …])</code>: TypeBox infers exactly such a union type from it.</p>
+
+<h2>What the linter adds: un-awaited promises</h2>
+
+<p>In <code>main.ts</code> you'll find <code>process.on("SIGTERM", (signal) =&gt; void shutdown(signal))</code>.
+<code>shutdown</code> is <code>async</code>, so it returns a promise, and <code>process.on</code>
+ignores whatever its callback returns. If that promise ever rejected, nothing would be waiting for
+it. Oxlint's type-aware rules (<code>no-floating-promises</code>, <code>no-misused-promises</code>)
+flag that pattern. The <code>void</code> operator tells the linter "I've handled errors inside
+<code>shutdown</code>; I'm deliberately not awaiting it." Promises get a full lesson in M2.</p>
+
+<h2>One supply-chain detail</h2>
+
+<p>When we installed dependencies, pnpm skipped <code>typebox@1.4.8</code>, published about 22 hours
+earlier, and picked <code>1.4.7</code>. pnpm 11 can hold back releases that are too new
+(<a href="https://pnpm.io/settings/dependency-resolution#minimumreleaseage"><code>minimumReleaseAge</code></a>), because a
+hijacked package version is usually caught and pulled within hours. Together with the committed
+<code>pnpm-lock.yaml</code> and <code>--frozen-lockfile</code> in CI and Docker, every install gets the
+exact versions we tested.</p>
+
+<h2>Try it</h2>
+
+<ol class="steps">
+  <li><code>pnpm build</code>, then open <code>src/app.ts</code> and <code>dist/app.js</code> side by side.
+    Find the two vanished imports and the rewritten extension.</li>
+  <li><b>Predict first</b>, then add <code>export enum Color { Red }</code> to the end of
+    <code>src/config.ts</code> and run <code>pnpm typecheck</code>.
+    <details class="recall"><summary>What you should see</summary>
+    <p><code>error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled.</code>
+    Remove the line again.</p></details></li>
+  <li>In <code>src/main.ts</code>, change <code>(signal) =&gt; void shutdown(signal)</code> to
+    <code>(signal) =&gt; shutdown(signal)</code> and run <code>pnpm lint</code>.
+    <details class="recall"><summary>What you should see</summary>
+    <p><code>typescript(no-misused-promises): Promise returned in function argument where a void
+    return was expected.</code> Put the <code>void</code> back.</p></details></li>
+</ol>
+
+<h2>Check yourself</h2>
+
+<div class="quiz">
+  <section class="quiz-q" data-correct="d">
+    <p class="q"><code>src/app.ts</code> has <code>import { healthRoutes } from "./routes/health.ts"</code>.
+    What does <code>dist/app.js</code> contain?</p>
+    <button data-choice="a"><code>from "./routes/health.ts"</code></button>
+    <button data-choice="b"><code>from "./routes/health"</code></button>
+    <button data-choice="c"><code>from "../src/routes/health.js"</code></button>
+    <button data-choice="d"><code>from "./routes/health.js"</code></button>
+    <div class="why"><code>rewriteRelativeImportExtensions</code> swaps <code>.ts</code> for
+    <code>.js</code> and keeps the path relative. The extension can't be dropped, because ES modules
+    need it.</div>
+  </section>
+
+  <section class="quiz-q" data-correct="a">
+    <p class="q">What happens to <code>import type { Config } from "./config.ts"</code> in the compiled output?</p>
+    <button data-choice="a">The import line is removed entirely</button>
+    <button data-choice="b">It becomes a normal runtime import</button>
+    <button data-choice="c">It is rewritten to config.js only</button>
+    <button data-choice="d">It becomes a comment for debugging</button>
+    <div class="why">Types don't exist at runtime. With <code>verbatimModuleSyntax</code>, anything
+    marked <code>type</code> is deleted and nothing else is touched.</div>
+  </section>
+
+  <section class="quiz-q" data-correct="c">
+    <p class="q">We compile to <code>dist/</code> for production. Why keep <code>erasableSyntaxOnly</code> on?</p>
+    <button data-choice="a">So the compiled output becomes much smaller</button>
+    <button data-choice="b">So Fastify can read our type annotations</button>
+    <button data-choice="c">So dev can run src without building</button>
+    <button data-choice="d">So Vitest can skip transforming test files</button>
+    <div class="why"><code>node --watch src/main.ts</code> only works if every TypeScript feature in
+    <code>src/</code> can be stripped. One <code>enum</code> would break dev mode.</div>
+  </section>
+
+  <section class="quiz-q" data-correct="b">
+    <p class="q">What does <code>"type": "module"</code> in <code>package.json</code> decide?</p>
+    <button data-choice="a">That TypeScript compiles in strict mode</button>
+    <button data-choice="b">That .js files are ES modules</button>
+    <button data-choice="c">That pnpm installs only module packages</button>
+    <button data-choice="d">That Node loads files in parallel</button>
+    <div class="why">It sets how Node interprets <code>.js</code> files in the package: ES modules
+    (<code>import</code>/<code>export</code>) instead of CommonJS (<code>require</code>).</div>
+  </section>
+
+  <section class="quiz-q" data-correct="d">
+    <p class="q">Why did pnpm install <code>typebox@1.4.7</code> when <code>1.4.8</code> existed?</p>
+    <button data-choice="a">1.4.8 failed to compile under TypeScript 7</button>
+    <button data-choice="b">1.4.8 conflicts with the Fastify type provider</button>
+    <button data-choice="c">1.4.8 is flagged as deprecated on npm</button>
+    <button data-choice="d">1.4.8 was published under a day ago</button>
+    <div class="why">pnpm 11's <code>minimumReleaseAge</code> holds back very fresh releases, a defence
+    against hijacked versions that usually get pulled within hours.</div>
+  </section>
+</div>
+
+<details class="recall">
+  <summary>Tomorrow, without looking: name the four tsconfig settings from this lesson and what each one does.</summary>
+  <p><code>module: nodenext</code>: check imports with Node's real rules ·
+  <code>verbatimModuleSyntax</code>: <code>import type</code> is deleted, everything else kept ·
+  <code>rewriteRelativeImportExtensions</code>: <code>.ts</code> → <code>.js</code> in <code>dist/</code> ·
+  <code>erasableSyntaxOnly</code>: no enums, parameter properties or runtime namespaces.</p>
+</details>
+
+<div class="source">
+  <p><strong>Primary source</strong></p>
+  <p><a href="https://nodejs.org/api/typescript.html">Node.js docs: Modules: TypeScript</a> explains
+  type stripping, what it can't do, and the recommended <code>tsconfig</code>, which ours follows
+  almost exactly. For the "why" behind ES module rules, read
+  <a href="https://nodejs.org/api/esm.html">Node.js docs: ECMAScript modules</a> up to "Import specifiers".</p>
+</div>
+
+<div class="ask">
+  <p><strong>Ask your teacher</strong></p>
+  <p>Unsure why CommonJS and ES modules both exist, what <code>skipLibCheck</code> skips, or how this
+  compares to Python's import system? Ask in the session.</p>
+</div>
+
+<p>Quick reference: <a href="../reference/typescript-toolchain.html">TypeScript toolchain cheat sheet</a>.</p>
+
+<nav class="lesson-nav">
+  <a href="0001-how-the-service-starts-and-stops.html">← Lesson 1: How the service starts and stops</a>
+  <span></span>
+</nav>
+
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

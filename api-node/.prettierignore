@@ -1,0 +1,7 @@
+dist/
+coverage/
+pnpm-lock.yaml
+test/jinja-parity/seed/
+learn/lessons/
+learn/reference/
+learn/assets/

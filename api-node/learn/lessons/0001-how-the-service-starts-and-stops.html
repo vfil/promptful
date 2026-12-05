@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lesson 1 · How the service starts and stops</title>
+<link rel="stylesheet" href="../assets/course.css">
+</head>
+<body>
+
+<p class="kicker">Lesson 1 · Milestone M0 · about 15 minutes</p>
+<h1>How the service starts and stops</h1>
+<p class="subtitle">Every deploy stops your service. Done carelessly, every deploy drops requests.</p>
+
+<div class="goal">
+  <p><strong>The win</strong></p>
+  <p>You can explain, step by step, what <code>api-node</code> does from <code>node dist/main.js</code>
+  to exit code 0. You'll also break the shutdown on purpose, watch a test catch it, then fix it again.</p>
+</div>
+
+<h2>Why this matters before anything else</h2>
+
+<p>When you deploy a new image, <code>docker stop</code> sends the running container <b>SIGTERM</b>.
+It then waits, by default 10 seconds on Linux, and sends <b>SIGKILL</b> if the process is still
+alive (<a href="https://docs.docker.com/reference/cli/docker/container/stop/">Docker docs</a>).
+SIGKILL can't be caught: in-flight requests die mid-response, and nothing is logged.</p>
+
+<p>What does Node do with SIGTERM if you haven't installed a listener? It exits at once
+with code 143 (128 + 15, the signal number). If you <em>do</em> install a listener,
+that default behaviour goes away and shutting down becomes your job
+(<a href="https://nodejs.org/api/process.html#signal-events">Node docs: signal events</a>).</p>
+
+<p class="note">In <code>api/</code>, uvicorn handles the signals for you. In Node, a bare HTTP server
+does nothing special, so <code>src/main.ts</code> does it explicitly. This is the first place where
+Node asks you to own something Python's tooling hid.</p>
+
+<h2>The life of the process</h2>
+
+<ol class="timeline">
+  <li><span class="when">start</span>
+    <b>Validate config, or die.</b> <code>loadConfig()</code> fills in defaults, converts
+    <code>"8000"</code> into <code>8000</code>, and validates the result. A bad value exits with code 1
+    and a readable message, before anything else happens.</li>
+  <li><b>Build the app.</b> <code>buildApp(config)</code> creates Fastify, its logger and routes,
+    but doesn't open a port. Tests stop here and use <code>app.inject()</code>.</li>
+  <li><b>Listen.</b> <code>app.listen()</code> opens port 8000. <code>/healthz</code> and
+    <code>/readyz</code> both return 200.</li>
+  <li class="signal"><span class="when">SIGTERM arrives</span>
+    <b>Flip readiness.</b> <code>/readyz</code> starts returning 503, which tells a load balancer
+    to stop sending new traffic.</li>
+  <li><b>Drain.</b> <code>app.close()</code> stops accepting connections, waits for in-flight
+    requests, then runs <code>onClose</code> hooks (from M1: closing the Postgres pool).</li>
+  <li><b>Exit 0.</b> With nothing left to do, the event loop is empty and Node exits on its own.
+    A safety timer (<code>SHUTDOWN_TIMEOUT_MS</code>) forces exit code 1 if draining hangs.</li>
+</ol>
+
+<figure class="code">
+<figcaption>src/main.ts (trimmed)</figcaption>
+<pre><code>async function shutdown(signal) {
+  lifecycle.beginShutdown();                      <span class="dim">// step 4: /readyz → 503</span>
+  setTimeout(() =&gt; process.exit(1), config.SHUTDOWN_TIMEOUT_MS)
+    .unref();                                     <span class="dim">// safety net, doesn't keep Node alive</span>
+  await app.close();                              <span class="dim">// step 5: drain</span>
+}                                                 <span class="dim">// step 6: nothing left → exit 0</span>
+
+process.on("SIGTERM", (signal) =&gt; void shutdown(signal));</code></pre>
+</figure>
+
+<details class="recall">
+  <summary>Before reading on: why does the safety timer call <code>.unref()</code>?</summary>
+  <p>A pending timer keeps the event loop busy, and Node won't exit while there's pending work.
+  Without <code>unref()</code>, a <em>successful</em> shutdown would sit idle for 8 seconds until the
+  timer fired and exited with code 1. <code>unref()</code> says: fire if the process is still alive,
+  but don't be the reason it stays alive.</p>
+</details>
+
+<h2>The bug we found while building this</h2>
+
+<p>The first version of M0 had steps 4–6 exactly as above, and a test that held a request
+open, called <code>app.close()</code>, then released the request. The test hung. Measuring it showed:</p>
+
+<figure class="code">
+<figcaption>timings from the diagnostic run, before the fix</figcaption>
+<pre><code>152ms releasing handler
+161ms response 200 connection=<span class="hl">keep-alive</span>
+163ms body read
+      … close() never resolves</code></pre>
+</figure>
+
+<p>The request finished, but the response told the client to <em>keep the connection open</em>
+for reuse. The socket stayed open, and <code>close()</code> waits for every socket. Fastify's
+keep-alive timeout is 72 seconds
+(<a href="https://fastify.dev/docs/latest/Reference/Server/#factory-keep-alive-timeout">Fastify docs</a>),
+much longer than our 8-second safety timer. In production, any client holding a keep-alive
+connection during a deploy would turn a clean shutdown into <code>exit 1</code> and a "timed out"
+error in the logs.</p>
+
+<p>Fastify does close <em>idle</em> connections when <code>close()</code> starts
+(<a href="https://fastify.dev/docs/latest/Reference/Server/#forcecloseconnections"><code>forceCloseConnections: "idle"</code></a>).
+Our connection was <em>busy</em> at that moment and only became idle a few milliseconds later.
+The fix is two hooks:</p>
+
+<figure class="code">
+<figcaption>src/app.ts</figcaption>
+<pre><code>let closing = false;
+app.addHook("preClose", async () =&gt; { closing = true; });
+app.addHook("onSend", async (_request, reply) =&gt; {
+  if (closing) reply.header("connection", "close");
+});</code></pre>
+</figure>
+
+<p><a href="https://fastify.dev/docs/latest/Reference/Hooks/#pre-close"><code>preClose</code></a>
+runs when <code>close()</code> begins, while in-flight requests are still running. From then on,
+every response says <code>Connection: close</code>, so Node closes the socket once the response is
+sent, and <code>close()</code> resolves about 10 ms after the last request.</p>
+
+<p class="note">These hooks are registered on the <em>root</em> app, not inside the health plugin.
+Fastify hooks are <a href="https://fastify.dev/docs/latest/Reference/Encapsulation/">encapsulated</a>:
+a hook added inside a plugin only applies to that plugin's routes. Plugins and encapsulation get
+their own lesson in M3.</p>
+
+<h2>Liveness is not readiness</h2>
+
+<table>
+  <tr><th></th><th>/healthz: liveness</th><th>/readyz: readiness</th></tr>
+  <tr><td>Question</td><td>Is the process alive?</td><td>Should it get traffic right now?</td></tr>
+  <tr><td>Failing means</td><td>Restart me</td><td>Don't route to me (yet)</td></tr>
+  <tr><td>Checks the DB?</td><td><b>Never</b></td><td>Yes, from M1</td></tr>
+  <tr><td>During shutdown</td><td>200</td><td>503</td></tr>
+</table>
+
+<p>Why must liveness never check the database? If Postgres goes down and every replica's liveness
+check fails, the orchestrator restarts all of them. That doesn't fix Postgres; it only adds a
+restart storm to the outage. The <a href="https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/">Kubernetes
+probe docs</a> describe the same split.</p>
+
+<h2>Two more production habits in <code>main.ts</code></h2>
+
+<p><b>Crash on the unexpected.</b> An <code>uncaughtException</code> or an unhandled promise
+rejection means a bug escaped every handler and the process state can't be trusted. We log it
+as <code>fatal</code> and exit 1, and Docker or Compose restarts the container. Node already turns
+unhandled rejections into a crash by default (since v15,
+<a href="https://nodejs.org/api/cli.html#--unhandled-rejectionsmode">Node CLI docs</a>); our handler
+just makes sure the reason reaches the logs as JSON. See also
+<a href="https://github.com/goldbergyoni/nodebestpractices/blob/master/sections/errorhandling/shuttingtheprocess.md">Node Best Practices 2.6</a>.</p>
+
+<p><b>Exec-form <code>CMD</code> in the Dockerfile.</b>
+<code>CMD ["node", "dist/main.js"]</code> runs Node directly as PID 1, so SIGTERM reaches it.
+The shell form, <code>CMD node dist/main.js</code>, runs Node under <code>/bin/sh -c</code>, and the
+shell doesn't pass signals on
+(<a href="https://docs.docker.com/reference/dockerfile/#shell-and-exec-form">Dockerfile reference</a>).
+We tested it: <code>docker stop</code> took under a second and the logs showed <code>"pid":1</code>
+and <code>shutdown complete</code>.</p>
+
+<h2>Try it</h2>
+
+<ol class="steps">
+  <li>In <code>api-node/</code>: <code>pnpm test</code>. Eight tests pass.</li>
+  <li><b>Predict first:</b> if you delete the <code>onSend</code> hook from <code>src/app.ts</code>,
+    which test fails, and how? Write your guess down. Then delete it and run
+    <code>pnpm exec vitest run test/shutdown.test.ts</code>.
+    <details class="recall"><summary>What you should see</summary>
+    <p>"app.close() waits for an in-flight request to finish" fails. Either the
+    <code>connection</code> header assertion fails (<code>keep-alive</code> instead of
+    <code>close</code>), or the test times out waiting for <code>close()</code>.
+    Put the hook back and confirm it passes again.</p></details></li>
+  <li>Run it for real: <code>PORT=8100 pnpm dev</code> (8100 so it doesn't clash with the Python API
+    on 8000). In another terminal: <code>curl -i localhost:8100/readyz</code>. Back in the first
+    terminal, press Ctrl-C and read the three log lines: SIGINT, then "shutdown started", then
+    "shutdown complete".</li>
+  <li>Bad config: <code>PORT=abc node src/main.ts; echo $?</code>. You should get a readable
+    message and <code>1</code>.</li>
+</ol>
+
+<h2>Check yourself</h2>
+
+<div class="quiz">
+  <section class="quiz-q" data-correct="a">
+    <p class="q">You run a plain Node HTTP server with no signal listeners, and send it
+    <code>kill -TERM</code>. What happens?</p>
+    <button data-choice="a">Node exits immediately with code 143</button>
+    <button data-choice="b">Node waits for requests, then exits</button>
+    <button data-choice="c">Node ignores it until SIGKILL arrives</button>
+    <button data-choice="d">Node logs a warning and continues</button>
+    <div class="why">Node's default SIGTERM handler exits with 128 + 15 = 143, without draining
+    anything. Draining only happens because <code>main.ts</code> installs its own handler.</div>
+  </section>
+
+  <section class="quiz-q" data-correct="c">
+    <p class="q">Postgres is down. What should <code>/healthz</code> (liveness) return?</p>
+    <button data-choice="a">503, until the database comes back</button>
+    <button data-choice="b">500, so the orchestrator gets alerted</button>
+    <button data-choice="c">200, because the process is alive</button>
+    <button data-choice="d">503, because requests would fail anyway</button>
+    <div class="why">Liveness failing means "restart me". Restarting can't fix the database; it only
+    adds a restart storm. Reporting dependency trouble is readiness's job.</div>
+  </section>
+
+  <section class="quiz-q" data-correct="b">
+    <p class="q">Without the <code>onSend</code> hook, why could <code>app.close()</code> hang after
+    the last request finishes?</p>
+    <button data-choice="a">The handler keeps running after shutdown begins</button>
+    <button data-choice="b">The kept-alive socket stays open after responding</button>
+    <button data-choice="c">Fastify refuses to close while logging requests</button>
+    <button data-choice="d">The readiness probe blocks the shutdown sequence</button>
+    <div class="why">The response said <code>Connection: keep-alive</code>, so the client kept the
+    socket for reuse. <code>close()</code> waits for every socket, up to the 72 s keep-alive timeout.</div>
+  </section>
+
+  <section class="quiz-q" data-correct="d">
+    <p class="q">Why doesn't <code>shutdown()</code> call <code>process.exit(0)</code> after
+    <code>await app.close()</code>?</p>
+    <button data-choice="a">Calling process.exit there would throw a runtime error</button>
+    <button data-choice="b">Docker restarts containers that exit with code zero</button>
+    <button data-choice="c">Fastify already calls process.exit after close finishes successfully</button>
+    <button data-choice="d">Node exits itself once the event loop empties</button>
+    <div class="why">Once the server and timers are gone there's no pending work, so Node exits with
+    <code>process.exitCode</code>. Letting it happen naturally also lets pending writes, such as
+    the last log line, flush first.</div>
+  </section>
+
+  <section class="quiz-q" data-correct="c">
+    <p class="q">Why is the Dockerfile's <code>CMD</code> written as a JSON array?</p>
+    <button data-choice="a">So Docker can validate the command as JSON</button>
+    <button data-choice="b">So the image builds faster with cached layers</button>
+    <button data-choice="c">So Node is PID 1 and receives SIGTERM</button>
+    <button data-choice="d">So the shell expands environment variables like PORT</button>
+    <div class="why">Exec form runs Node directly. Shell form puts <code>/bin/sh -c</code> in
+    between, which doesn't forward signals, so the container would sit out the full 10 s and
+    then be SIGKILLed.</div>
+  </section>
+</div>
+
+<details class="recall">
+  <summary>Tomorrow, without looking: name the six steps of the process's life, and say which one
+  the keep-alive fix belongs to.</summary>
+  <p>Validate config → build app → listen → (SIGTERM) flip readiness → drain → exit 0.
+  The fix belongs to <b>drain</b>: it makes sure every socket actually closes.</p>
+</details>
+
+<div class="source">
+  <p><strong>Primary source</strong></p>
+  <p><a href="https://github.com/goldbergyoni/nodebestpractices/blob/master/sections/docker/graceful-shutdown.md">Node Best Practices: "Shutdown smartly and gracefully"</a>,
+  a short section on SIGTERM, draining and Docker. Then skim Fastify's
+  <a href="https://fastify.dev/docs/latest/Reference/Server/#close"><code>close</code></a> and
+  <a href="https://fastify.dev/docs/latest/Reference/Hooks/#pre-close"><code>preClose</code></a> docs to see
+  where our fix fits in.</p>
+</div>
+
+<div class="ask">
+  <p><strong>Ask your teacher</strong></p>
+  <p>Anything unclear, such as why <code>void shutdown(signal)</code> has a <code>void</code>, what
+  "the event loop is empty" really means, or how this compares to uvicorn? Ask in the session.
+  I'll explain, and fold the answer into the next lesson.</p>
+</div>
+
+<p>Quick reference: <a href="../reference/process-lifecycle.html">Process lifecycle cheat sheet</a>.</p>
+
+<nav class="lesson-nav">
+  <span></span>
+  <a href="0002-from-typescript-to-running-javascript.html">Lesson 2: From TypeScript to running JavaScript →</a>
+</nav>
+
+<script src="../assets/quiz.js"></script>
+</body>
+</html>
